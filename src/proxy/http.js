@@ -6,9 +6,22 @@ const { connectViaExit } = require("./upstream");
 
 /**
  * Local HTTP proxy with CONNECT support (browsers / system proxy).
+ *
+ * `dial(host, port)` overrides how the upstream is opened, so a session with
+ * an exit chain can fail a request over to the next hop instead of answering
+ * 502 for every request once its share node dies.
  */
-function createHttpProxyServer({ host, port, getExit, meter, onLog }) {
+function createHttpProxyServer({ host, port, getExit, dial, meter, onLog }) {
   const log = onLog || (() => {});
+  const openUpstream =
+    typeof dial === "function"
+      ? dial
+      : (targetHost, targetPort) =>
+          connectViaExit(typeof getExit === "function" ? getExit() : null, targetHost, targetPort);
+  const activeExitId = () => {
+    const exit = typeof getExit === "function" ? getExit() : null;
+    return (exit && exit.id) || "direct";
+  };
 
   const server = http.createServer((req, res) => {
     // plain HTTP proxy
@@ -16,8 +29,7 @@ function createHttpProxyServer({ host, port, getExit, meter, onLog }) {
     const cleanup = () => meter && meter.closeConn();
     try {
       const u = new URL(req.url);
-      const exit = typeof getExit === "function" ? getExit() : null;
-      connectViaExit(exit, u.hostname, Number(u.port || 80))
+      openUpstream(u.hostname, Number(u.port || 80))
         .then((remote) => {
           const headers = { ...req.headers, host: u.host };
           delete headers["proxy-connection"];
@@ -74,8 +86,7 @@ function createHttpProxyServer({ host, port, getExit, meter, onLog }) {
     };
     const [hostName, portStr] = String(req.url || "").split(":");
     const targetPort = Number(portStr || 443);
-    const exit = typeof getExit === "function" ? getExit() : null;
-    connectViaExit(exit, hostName, targetPort)
+    openUpstream(hostName, targetPort)
       .then((remote) => {
         clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
         if (head && head.length) {
@@ -100,7 +111,7 @@ function createHttpProxyServer({ host, port, getExit, meter, onLog }) {
           clientSocket.destroy();
           cleanup();
         });
-        log(`http-connect ok ${hostName}:${targetPort} via ${(exit && exit.id) || "direct"}`);
+        log(`http-connect ok ${hostName}:${targetPort} via ${activeExitId()}`);
       })
       .catch((err) => {
         clientSocket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");

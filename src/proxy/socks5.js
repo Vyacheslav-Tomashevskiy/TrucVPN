@@ -6,9 +6,19 @@ const { connectViaExit } = require("./upstream");
 /**
  * Local SOCKS5 server. Client apps point system proxy here.
  * Traffic is dialed via residential exit from MRGMinner share (or direct).
+ *
+ * `dial(host, port)` overrides how the upstream is opened. A session with an
+ * exit chain passes its own so a dead share node fails over to the next hop
+ * per connection instead of failing every request until reconnect; without it
+ * the server keeps dialing whatever `getExit()` returns.
  */
-function createSocks5Server({ host, port, getExit, meter, onLog }) {
+function createSocks5Server({ host, port, getExit, dial, meter, onLog }) {
   const log = onLog || (() => {});
+  const openUpstream =
+    typeof dial === "function"
+      ? dial
+      : (targetHost, targetPort) =>
+          connectViaExit(typeof getExit === "function" ? getExit() : null, targetHost, targetPort);
 
   const server = net.createServer((client) => {
     meter && meter.openConn();
@@ -103,10 +113,9 @@ function createSocks5Server({ host, port, getExit, meter, onLog }) {
           return;
         }
 
-        const exit = typeof getExit === "function" ? getExit() : null;
         let remote;
         try {
-          remote = await connectViaExit(exit, targetHost, targetPort);
+          remote = await openUpstream(targetHost, targetPort);
         } catch (err) {
           log(`socks connect fail ${targetHost}:${targetPort} ${err.message}`);
           client.write(Buffer.from([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
@@ -117,7 +126,10 @@ function createSocks5Server({ host, port, getExit, meter, onLog }) {
         // success reply: bind 0.0.0.0:0
         client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
         pipeWithMeter(client, remote, meter, cleanup);
-        log(`socks ok ${targetHost}:${targetPort} via ${(exit && exit.id) || "direct"}`);
+        // Read the exit after the dial, not before: with a chain the hop that
+        // served this connection may not be the one we started with.
+        const served = typeof getExit === "function" ? getExit() : null;
+        log(`socks ok ${targetHost}:${targetPort} via ${(served && served.id) || "direct"}`);
       } catch (err) {
         log(`socks error ${err.message}`);
         cleanup();

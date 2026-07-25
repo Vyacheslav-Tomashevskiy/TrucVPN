@@ -4,7 +4,9 @@ const { BandwidthMeter } = require("./meter");
 const { createSocks5Server } = require("./proxy/socks5");
 const { createHttpProxyServer } = require("./proxy/http");
 const { loadConfig, saveSession, loadSession } = require("./config");
-const { listExits, pickExit, findExit } = require("./catalog");
+const { listExits, findExit } = require("./catalog");
+const { HopChain, parsePreference } = require("./chain");
+const { connectViaExit } = require("./proxy/upstream");
 
 /** In-process active VPN session (one per CLI process). */
 let active = null;
@@ -13,39 +15,103 @@ function getActive() {
   return active;
 }
 
-async function connect({ exitId, region, json } = {}) {
+/**
+ * Preference tokens for this connect, most preferred first.
+ * An explicit `--exit` still wins; what used to be the only choice is now just
+ * the head of the chain, with everything else behind it as failover.
+ */
+function buildPreference({ exitId, region, prefer, config }) {
+  const tokens = [];
+  if (exitId) {
+    tokens.push(String(exitId));
+  }
+  if (region && String(region) !== "auto") {
+    tokens.push(String(region));
+  }
+  tokens.push(...parsePreference(prefer));
+  if (!prefer) {
+    tokens.push(...parsePreference(config.exitPreference));
+  }
+  if (!region && config.preferredRegion && config.preferredRegion !== "auto") {
+    tokens.push(String(config.preferredRegion));
+  }
+  return parsePreference(tokens);
+}
+
+/**
+ * Walk the chain at connect time and settle on the first hop that answers.
+ * Unreachable share nodes go straight onto a cooldown, so the first request
+ * does not have to rediscover what the probe already knows.
+ */
+async function probeChain(chain, { probe = probeShare, onLog = () => {} } = {}) {
+  const checks = [];
+  for (const hop of chain.hops) {
+    if (String(hop.protocol).toLowerCase() === "direct") {
+      // The local direct exit has nothing to probe - it is reachable by
+      // definition, and it is the tail of the chain.
+      chain.markUp(hop.id);
+      chain.activeId = hop.id;
+      checks.push({ id: hop.id, ok: true, probed: false });
+      break;
+    }
+    const ok = await probe(hop.exit);
+    checks.push({ id: hop.id, ok, probed: true });
+    if (ok) {
+      chain.markUp(hop.id);
+      chain.activeId = hop.id;
+      break;
+    }
+    onLog(`exit ${hop.id} unreachable at connect - skipping to next hop`);
+    chain.markDown(hop.id, "share node unreachable at connect");
+  }
+  if (!chain.active() && chain.hops.length) {
+    // Every hop failed its probe and there is no direct tail: keep the most
+    // preferred one active so per-request failover can still recover it.
+    chain.activeId = chain.hops[0].id;
+  }
+  return checks;
+}
+
+/**
+ * What `status` and the logs should call the current exit.
+ *
+ * When traffic is riding the direct tail because the share nodes are down,
+ * that is reported the way it always was - as a fallback off the preferred
+ * exit, not as a healthy "direct" connection.
+ */
+function describeExit(chain) {
+  const hop = chain.active();
+  if (!hop) {
+    return null;
+  }
+  const head = chain.hops[0];
+  if (hop.source === "fallback" && head && head.id !== hop.id) {
+    return {
+      id: `${head.id}+direct-fallback`,
+      name: `${head.exit.name || head.id} (direct fallback)`,
+      protocol: "direct",
+      region: head.region,
+      residential: false,
+      source: "direct-fallback",
+      parent_exit: head.id
+    };
+  }
+  return { ...hop.exit };
+}
+
+async function connect({ exitId, region, prefer, json } = {}) {
   if (active) {
     throw new Error("already connected - disconnect first");
   }
   const config = loadConfig();
   const exits = await listExits(config);
-  let exit = exitId ? findExit(exits, exitId) : null;
-  if (!exit) {
-    exit = pickExit(exits, region || config.preferredRegion);
+  if (!exits.length) {
+    throw new Error("no exits available");
   }
-  if (!exit) {
-    throw new Error("no exit selected");
-  }
-
-  // When share node is offline and exit points at share ports, fall back to direct
-  // so demo still works offline (local proxy only).
-  let effectiveExit = { ...exit };
-  if (exit.protocol !== "direct") {
-    const ok = await probeShare(exit);
-    if (!ok) {
-      effectiveExit = {
-        id: `${exit.id}+direct-fallback`,
-        name: `${exit.name} (direct fallback)`,
-        protocol: "direct",
-        region: exit.region,
-        residential: false,
-        source: "direct-fallback",
-        parent_exit: exit.id
-      };
-    }
+  if (exitId && !findExit(exits, exitId)) {
+    throw new Error(`unknown exit: ${exitId}`);
   }
 
-  const meter = new BandwidthMeter();
   const logs = [];
   const onLog = (line) => {
     logs.push({ t: Date.now(), line: String(line) });
@@ -54,11 +120,38 @@ async function connect({ exitId, region, json } = {}) {
     }
   };
 
-  const getExit = () => effectiveExit;
+  const chain = HopChain.from(exits, buildPreference({ exitId, region, prefer, config }), {
+    cooldownMs: Number(config.failoverCooldownMs) || undefined,
+    dialTimeoutMs: config.dialTimeoutMs,
+    allowDirect: config.allowDirectFallback !== false,
+    onSwitch: (event) =>
+      onLog(`exit failover ${event.from || "(none)"} -> ${event.to} (${event.reason})`)
+  });
+  if (!chain.length) {
+    throw new Error("no exit selected");
+  }
+  for (const token of chain.unresolved || []) {
+    onLog(`exit preference "${token}" matched no exit in the catalog - ignored`);
+  }
+
+  await probeChain(chain, { onLog });
+  const effectiveExit = describeExit(chain);
+  const requestedExit = chain.hops[0].exit;
+
+  const meter = new BandwidthMeter();
+
+  // The proxies ask for the exit only to label their logs now; the chain is
+  // what actually opens the upstream, and it may answer from a different hop
+  // than the previous request used.
+  const getExit = () => describeExit(chain) || effectiveExit;
+  const dial = (targetHost, targetPort) =>
+    chain.dial(targetHost, targetPort, { connect: connectViaExit });
+
   const socks = await createSocks5Server({
     host: config.localSocksHost,
     port: config.localSocksPort,
     getExit,
+    dial,
     meter,
     onLog
   });
@@ -66,6 +159,7 @@ async function connect({ exitId, region, json } = {}) {
     host: config.localHttpHost,
     port: config.localHttpPort,
     getExit,
+    dial,
     meter,
     onLog
   });
@@ -74,7 +168,8 @@ async function connect({ exitId, region, json } = {}) {
     id: `sess_${Date.now().toString(36)}`,
     connected_at: new Date().toISOString(),
     exit: effectiveExit,
-    requested_exit: exit,
+    requested_exit: requestedExit,
+    chain,
     socks: { host: config.localSocksHost, port: config.localSocksPort },
     http: { host: config.localHttpHost, port: config.localHttpPort },
     kill_switch: Boolean(config.killSwitch),
@@ -84,12 +179,17 @@ async function connect({ exitId, region, json } = {}) {
     logs,
     servers: { socks, http: httpProxy },
     status() {
+      const snapshot = this.chain.snapshot();
       return {
         id: this.id,
         connected: true,
         connected_at: this.connected_at,
-        exit: this.exit,
+        // Live, not the exit we started on: after a failover this is the hop
+        // carrying traffic right now.
+        exit: describeExit(this.chain) || this.exit,
         requested_exit: this.requested_exit,
+        active_hop: snapshot.active_hop,
+        chain: snapshot,
         socks: this.socks,
         http: this.http,
         kill_switch: this.kill_switch,
@@ -113,6 +213,9 @@ async function connect({ exitId, region, json } = {}) {
     console.log(`TrucVPN connected via ${effectiveExit.id} (${effectiveExit.protocol})`);
     console.log(`  SOCKS5  ${config.localSocksHost}:${config.localSocksPort}`);
     console.log(`  HTTP    ${config.localHttpHost}:${config.localHttpPort}`);
+    if (chain.length > 1) {
+      console.log(`  chain   ${chain.hops.map((h) => h.id).join(" -> ")}`);
+    }
     if (effectiveExit.source === "direct-fallback") {
       console.log("  Note: MRGMinner share offline - using direct dial. Run: mrgminner share start");
     }
@@ -194,5 +297,8 @@ module.exports = {
   connect,
   disconnect,
   status,
-  listExits
+  listExits,
+  buildPreference,
+  probeChain,
+  describeExit
 };

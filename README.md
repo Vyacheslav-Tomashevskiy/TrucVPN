@@ -32,7 +32,7 @@ The daemon exposes:
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /api/health` | Daemon health and metadata |
-| `GET /api/status` | Connection state and proxy ports |
+| `GET /api/status` | Connection state, proxy ports, active hop and exit chain |
 | `GET /api/exits` | Live or sample exit catalog |
 | `GET /api/config` | Public runtime config |
 | `POST /api/config` | Update runtime config |
@@ -126,13 +126,31 @@ flags implemented by `trucvpn configure` and `trucvpn daemon`.
 | Command | Purpose |
 | --- | --- |
 | `trucvpn version` | Print version JSON |
-| `trucvpn configure` | Configure ports, share URL, region, kill switch |
+| `trucvpn configure` | Configure ports, share URL, region, kill switch, exit preference |
 | `trucvpn list` | List live/sample exits |
+| `trucvpn chain` | Show the exit chain a connect would build |
 | `trucvpn connect` | Start local SOCKS5/HTTP proxies |
 | `trucvpn disconnect` | Stop current session |
 | `trucvpn status` | Show connection and traffic |
 | `trucvpn doctor` | Print health report |
 | `trucvpn daemon` | Start local JSON control daemon |
+
+## Exit chain and failover
+
+A session is not pinned to one exit. `--prefer` takes an ordered list - exit
+ids, region codes, name fragments, or the wildcards `auto` / `direct` - and
+traffic rides the first hop that answers:
+
+```bash
+trucvpn configure --prefer "mock-sg-1,vn,auto"
+trucvpn chain                      # what that resolves to, without connecting
+trucvpn connect --prefer "vn,sg"   # or per connect
+```
+
+If the active share node dies mid-session the next hop takes over per
+connection, and traffic returns to the preferred hop once it is healthy again.
+`trucvpn status` shows the active hop and the state of every standby. Full
+reference: [docs/multihop.md](docs/multihop.md).
 
 ## Windows System Proxy
 

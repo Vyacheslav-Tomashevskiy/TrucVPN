@@ -69,6 +69,7 @@ async function startControlDaemon({ host, port } = {}) {
         const s = await session.connect({
           exitId: data.exit_id,
           region: data.region,
+          prefer: data.prefer || data.exit_preference,
           json: true
         });
         return json(res, s.status());
@@ -163,6 +164,12 @@ function normalizeConfig(data) {
     ["preferredRegion", "preferredRegion"],
     ["kill_switch", "killSwitch"],
     ["killSwitch", "killSwitch"],
+    ["exit_preference", "exitPreference"],
+    ["exitPreference", "exitPreference"],
+    ["failover_cooldown_ms", "failoverCooldownMs"],
+    ["failoverCooldownMs", "failoverCooldownMs"],
+    ["allow_direct_fallback", "allowDirectFallback"],
+    ["allowDirectFallback", "allowDirectFallback"],
     ["consumer_mrg_per_gb", "consumerMrgPerGb"],
     ["consumerMrgPerGb", "consumerMrgPerGb"]
   ];
@@ -213,6 +220,9 @@ function publicConfig(config) {
     killSwitch: config.killSwitch,
     splitTunnel: config.splitTunnel,
     preferredRegion: config.preferredRegion,
+    exitPreference: config.exitPreference,
+    failoverCooldownMs: config.failoverCooldownMs,
+    allowDirectFallback: config.allowDirectFallback,
     consumerMrgPerGb: config.consumerMrgPerGb
   };
 }

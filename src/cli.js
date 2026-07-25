@@ -2,6 +2,7 @@
 
 const { loadConfig, saveConfig } = require("./config");
 const { listExits, pickExit, findExit, sampleExits, summarizeRegions } = require("./catalog");
+const { resolveChain, parsePreference } = require("./chain");
 const session = require("./session");
 const { startControlDaemon } = require("./dashboard");
 const { formatBytes } = require("./meter");
@@ -25,6 +26,8 @@ async function main(argv) {
       return listCommand(flags);
     case "regions":
       return regionsCommand(flags);
+    case "chain":
+      return chainCommand(flags);
     case "connect":
       return connectCommand(flags);
     case "disconnect":
@@ -51,14 +54,24 @@ function help() {
 Usage:
   trucvpn version
   trucvpn configure [--socks-port N] [--http-port N] [--dashboard-host HOST] [--dashboard-port N] [--share-url URL] [--region CODE]
+                    [--prefer LIST] [--failover-cooldown MS] [--dial-timeout MS] [--direct-fallback true|false]
   trucvpn list [--json]
   trucvpn regions [--json]
-  trucvpn connect [--exit ID] [--region CODE] [--json]
+  trucvpn chain [--prefer LIST] [--json]
+  trucvpn connect [--exit ID] [--region CODE] [--prefer LIST] [--json]
   trucvpn disconnect [--json]
   trucvpn status [--json]
   trucvpn doctor
   trucvpn demo
   trucvpn daemon [--host HOST] [--port N]
+
+Exit chain:
+  --prefer takes an ordered list, most preferred first: exit ids, region codes,
+  name fragments, or the wildcards auto / direct. Example:
+    trucvpn connect --prefer "mock-sg-1,vn,auto"
+  Traffic rides the first hop that answers. If that share node dies mid-session
+  the next hop takes over per connection; when the preferred one comes back,
+  traffic returns to it. See docs/multihop.md.
 
 Architecture:
   Native apps/extensions -> TrucVPN control daemon -> local SOCKS5/HTTP -> MRGMinner share exit -> Internet
@@ -94,6 +107,21 @@ function configure(flags) {
   if (flags["kill-switch"] === "false") {
     updates.killSwitch = false;
   }
+  if (flags.prefer !== undefined && flags.prefer !== true) {
+    updates.exitPreference = parsePreference(flags.prefer);
+  }
+  if (flags["failover-cooldown"]) {
+    updates.failoverCooldownMs = Number(flags["failover-cooldown"]);
+  }
+  if (flags["dial-timeout"]) {
+    updates.dialTimeoutMs = Number(flags["dial-timeout"]);
+  }
+  if (flags["direct-fallback"] === "false") {
+    updates.allowDirectFallback = false;
+  }
+  if (flags["direct-fallback"] === true || flags["direct-fallback"] === "true") {
+    updates.allowDirectFallback = true;
+  }
   const cfg = saveConfig(updates);
   console.log(JSON.stringify({ ok: true, config: redact(cfg) }, null, 2));
 }
@@ -112,6 +140,48 @@ async function regionsCommand(flags) {
       `  ${region.region.padEnd(8)}  ${String(region.exits).padStart(3)} exits  ${String(region.residential).padStart(3)} residential`
     );
   }
+}
+
+/**
+ * Show the exit chain a connect would build, without connecting.
+ * Lets a preference list be checked - including typos, which are reported
+ * instead of silently shortening the chain.
+ */
+async function chainCommand(flags) {
+  const cfg = loadConfig();
+  const exits = await listExits(cfg);
+  const preference = parsePreference(
+    flags.prefer === true || flags.prefer === undefined ? cfg.exitPreference : flags.prefer
+  );
+  const { hops, unresolved } = resolveChain(exits, preference, {
+    allowDirect: cfg.allowDirectFallback !== false
+  });
+  if (flags.json) {
+    console.log(JSON.stringify({ preference, hops: hops.map(hopSummary), unresolved }, null, 2));
+    return;
+  }
+  console.log(`Exit chain (${hops.length} hops)  preference=${preference.join(", ") || "(none)"}`);
+  hops.forEach((hop, index) => {
+    const role = index === 0 ? "preferred" : hop.last_resort ? "last resort" : "failover";
+    console.log(
+      `  ${String(index + 1).padStart(2)}. ${hop.id.padEnd(18)}  ${String(hop.region || "-").padEnd(6)}  ${String(hop.protocol).padEnd(12)}  ${role}  (${hop.source})`
+    );
+  });
+  for (const token of unresolved) {
+    console.log(`  ! "${token}" matched no exit in the catalog - it will be ignored`);
+  }
+}
+
+function hopSummary(hop) {
+  return {
+    position: hop.position,
+    id: hop.id,
+    region: hop.region,
+    protocol: hop.protocol,
+    source: hop.source,
+    token: hop.token,
+    last_resort: hop.last_resort
+  };
 }
 
 async function listCommand(flags) {
@@ -134,6 +204,7 @@ async function connectCommand(flags) {
   const s = await session.connect({
     exitId: flags.exit || flags.e,
     region: flags.region,
+    prefer: flags.prefer === true ? undefined : flags.prefer,
     json: Boolean(flags.json)
   });
   if (flags.json) {
@@ -168,8 +239,20 @@ async function statusCommand(flags) {
   }
   console.log("status: connected");
   console.log(`  exit   ${s.exit.id} (${s.exit.protocol})`);
+  if (s.active_hop) {
+    console.log(`  hop    ${s.active_hop.position + 1}/${s.chain.length} ${s.active_hop.id} [${s.active_hop.state}]`);
+  }
   console.log(`  socks  ${s.socks.host}:${s.socks.port}`);
   console.log(`  http   ${s.http.host}:${s.http.port}`);
+  if (s.chain && s.chain.hops.length > 1) {
+    console.log("  chain");
+    for (const hop of s.chain.hops) {
+      const mark = hop.state === "active" ? ">" : " ";
+      const cooldown = hop.cooldown_ms_left ? ` cooldown ${Math.ceil(hop.cooldown_ms_left / 1000)}s` : "";
+      const err = hop.last_error ? ` (${hop.last_error})` : "";
+      console.log(`   ${mark} ${hop.id.padEnd(18)} ${hop.state.padEnd(9)}${cooldown}${err}`);
+    }
+  }
   console.log(
     `  traffic in=${formatBytes(s.traffic.bytes_in)} out=${formatBytes(s.traffic.bytes_out)} mrg~${s.traffic.estimated_mrg_cost}`
   );

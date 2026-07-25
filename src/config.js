@@ -17,6 +17,22 @@ const DEFAULTS = {
   killSwitch: false,
   splitTunnel: [],
   preferredRegion: "auto",
+  /**
+   * Ordered exit preference, most preferred first. Entries are exit ids,
+   * region codes, name fragments, or the wildcards `auto` / `direct`.
+   * Empty means "whatever the catalog ranks best". See docs/multihop.md.
+   */
+  exitPreference: [],
+  /** How long a hop stays out of rotation after a failed dial (doubles). */
+  failoverCooldownMs: 15000,
+  /**
+   * Per-hop dial timeout in ms. null keeps the upstream dialer default (15s).
+   * A share node that accepts TCP but never completes the handshake holds the
+   * chain for this long before the next hop is tried.
+   */
+  dialTimeoutMs: null,
+  /** Keep the local direct exit as the last hop when every share node is down. */
+  allowDirectFallback: true,
   /** MRG billed to consumer per GB through residential exit (mock economy). */
   consumerMrgPerGb: 2,
   stateDir: path.join(os.homedir(), ".trucvpn")
