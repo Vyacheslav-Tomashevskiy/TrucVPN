@@ -128,11 +128,28 @@ flags implemented by `trucvpn configure` and `trucvpn daemon`.
 | `trucvpn version` | Print version JSON |
 | `trucvpn configure` | Configure ports, share URL, region, kill switch |
 | `trucvpn list` | List live/sample exits |
-| `trucvpn connect` | Start local SOCKS5/HTTP proxies |
+| `trucvpn connect` | Start local SOCKS5/HTTP proxies (`--allow-direct` to accept a direct dial) |
 | `trucvpn disconnect` | Stop current session |
-| `trucvpn status` | Show connection and traffic |
+| `trucvpn status` | Show connection, traffic and kill switch state |
+| `trucvpn kill-switch` | Print the OS firewall rules; `--apply` / `--revert` to run them |
 | `trucvpn doctor` | Print health report |
 | `trucvpn daemon` | Start local JSON control daemon |
+
+## Kill switch
+
+Off by default. Two layers, documented in full - including what they cannot
+enforce - in [docs/kill-switch.md](docs/kill-switch.md):
+
+```bash
+trucvpn configure --kill-switch true   # proxy guard: refuse direct dials
+trucvpn kill-switch                    # print the OS firewall plan (changes nothing)
+trucvpn kill-switch --apply            # run it (needs admin/root)
+trucvpn kill-switch --revert           # remove the rules
+```
+
+With the guard armed, a session that would fall back to a direct dial is
+refused instead of being reported as connected, and the local proxies answer
+SOCKS5 `0x02` / HTTP `403` rather than dialing from your own address.
 
 ## Windows System Proxy
 

@@ -5,6 +5,7 @@ const os = require("node:os");
 const { loadConfig, saveConfig } = require("./config");
 const session = require("./session");
 const { listExits } = require("./catalog");
+const { buildFirewallPlan, selectTargets } = require("./firewall");
 const pkg = require("../package.json");
 
 async function startDashboard({ host, port } = {}) {
@@ -47,6 +48,7 @@ async function startControlDaemon({ host, port } = {}) {
             "POST /api/config",
             "POST /api/connect",
             "POST /api/disconnect",
+            "GET /api/kill-switch",
             "GET /api/proxy.pac"
           ]
         });
@@ -66,15 +68,47 @@ async function startControlDaemon({ host, port } = {}) {
       }
       if (url.pathname === "/api/connect" && req.method === "POST") {
         const data = await readJsonBody(req);
-        const s = await session.connect({
-          exitId: data.exit_id,
-          region: data.region,
-          json: true
-        });
-        return json(res, s.status());
+        try {
+          const s = await session.connect({
+            exitId: data.exit_id,
+            region: data.region,
+            allowDirect: Boolean(data.allow_direct),
+            json: true
+          });
+          return json(res, s.status());
+        } catch (err) {
+          if (err && err.code === "KILL_SWITCH") {
+            res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(
+              JSON.stringify({ ok: false, error: err.message, reason: err.reason, hint: err.hint }, null, 2)
+            );
+            return undefined;
+          }
+          throw err;
+        }
       }
       if (url.pathname === "/api/disconnect" && req.method === "POST") {
         return json(res, await session.disconnect());
+      }
+      if (url.pathname === "/api/kill-switch") {
+        // Read-only on purpose: this API has no authentication, so it must not
+        // be able to run privileged firewall commands. Applying is CLI-only.
+        const config = loadConfig();
+        const status = await session.status();
+        const activeExit = status.connected ? status.exit : status.session_file && status.session_file.exit;
+        const plan = await buildFirewallPlan({
+          platform: url.searchParams.get("platform") || process.platform,
+          targets: selectTargets({ config, exits: await listExits(config), activeExit }),
+          allowLan: url.searchParams.get("allow_lan") === "true",
+          allowDns: url.searchParams.get("allow_dns") === "true"
+        });
+        return json(res, {
+          armed: Boolean(config.killSwitch),
+          proxy_guard: status.kill_switch_state || { enabled: Boolean(config.killSwitch) },
+          apply_command: "trucvpn kill-switch --apply",
+          revert_command: "trucvpn kill-switch --revert",
+          plan
+        });
       }
       if (url.pathname === "/api/proxy.pac") {
         return proxyPac(res, loadConfig());

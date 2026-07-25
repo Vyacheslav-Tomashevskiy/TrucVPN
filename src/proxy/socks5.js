@@ -2,13 +2,17 @@
 
 const net = require("node:net");
 const { connectViaExit } = require("./upstream");
+const { PASSTHROUGH } = require("../killswitch");
 
 /**
  * Local SOCKS5 server. Client apps point system proxy here.
  * Traffic is dialed via residential exit from MRGMinner share (or direct).
+ *
+ * `killSwitch` is optional; without one the server behaves exactly as before.
  */
-function createSocks5Server({ host, port, getExit, meter, onLog }) {
+function createSocks5Server({ host, port, getExit, meter, onLog, killSwitch }) {
   const log = onLog || (() => {});
+  const guard = killSwitch || PASSTHROUGH;
 
   const server = net.createServer((client) => {
     meter && meter.openConn();
@@ -104,6 +108,17 @@ function createSocks5Server({ host, port, getExit, meter, onLog }) {
         }
 
         const exit = typeof getExit === "function" ? getExit() : null;
+
+        const verdict = guard.guard(exit);
+        if (!verdict.allowed) {
+          // 0x02 = connection not allowed by ruleset. The client sees a refusal
+          // instead of a working connection that left from the real address.
+          client.write(Buffer.from([0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+          log(`socks kill-switch blocked ${targetHost}:${targetPort} (${verdict.reason})`);
+          cleanup();
+          return;
+        }
+
         let remote;
         try {
           remote = await connectViaExit(exit, targetHost, targetPort);

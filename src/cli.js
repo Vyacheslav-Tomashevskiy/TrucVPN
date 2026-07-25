@@ -5,6 +5,7 @@ const { listExits, pickExit, findExit, sampleExits, summarizeRegions } = require
 const session = require("./session");
 const { startControlDaemon } = require("./dashboard");
 const { formatBytes } = require("./meter");
+const { buildFirewallPlan, executePlan, formatPlan, selectTargets, DEFAULT_RULE_NAME } = require("./firewall");
 const pkg = require("../package.json");
 
 async function main(argv) {
@@ -38,6 +39,9 @@ async function main(argv) {
     case "dashboard":
     case "gui":
       return daemonCommand(flags);
+    case "kill-switch":
+    case "killswitch":
+      return killSwitchCommand(flags);
     case "doctor":
       return doctorCommand(flags);
     default:
@@ -53,12 +57,20 @@ Usage:
   trucvpn configure [--socks-port N] [--http-port N] [--dashboard-host HOST] [--dashboard-port N] [--share-url URL] [--region CODE]
   trucvpn list [--json]
   trucvpn regions [--json]
-  trucvpn connect [--exit ID] [--region CODE] [--json]
+  trucvpn connect [--exit ID] [--region CODE] [--allow-direct] [--json]
   trucvpn disconnect [--json]
   trucvpn status [--json]
+  trucvpn kill-switch [--apply|--revert] [--platform NAME] [--allow-lan] [--allow-dns] [--json]
   trucvpn doctor
-  trucvpn demo
+  trucvpn demo [--allow-direct]
   trucvpn daemon [--host HOST] [--port N]
+
+Kill switch (default off):
+  trucvpn configure --kill-switch true    refuse direct dials through the local proxies
+  trucvpn kill-switch                     print the OS firewall rules (changes nothing)
+  trucvpn kill-switch --apply             run them (needs admin/root)
+  trucvpn kill-switch --revert            remove them
+  Limitations and caveats: docs/kill-switch.md
 
 Architecture:
   Native apps/extensions -> TrucVPN control daemon -> local SOCKS5/HTTP -> MRGMinner share exit -> Internet
@@ -88,11 +100,8 @@ function configure(flags) {
   if (flags.region) {
     updates.preferredRegion = String(flags.region);
   }
-  if (flags["kill-switch"] === true || flags["kill-switch"] === "true") {
-    updates.killSwitch = true;
-  }
-  if (flags["kill-switch"] === "false") {
-    updates.killSwitch = false;
+  if (flags["kill-switch"] !== undefined) {
+    updates.killSwitch = isTrue(flags["kill-switch"]);
   }
   const cfg = saveConfig(updates);
   console.log(JSON.stringify({ ok: true, config: redact(cfg) }, null, 2));
@@ -134,6 +143,7 @@ async function connectCommand(flags) {
   const s = await session.connect({
     exitId: flags.exit || flags.e,
     region: flags.region,
+    allowDirect: isTrue(flags["allow-direct"]),
     json: Boolean(flags.json)
   });
   if (flags.json) {
@@ -161,6 +171,7 @@ async function statusCommand(flags) {
   }
   if (!s.connected) {
     console.log("status: disconnected");
+    console.log(`  kill switch (proxy guard): ${s.kill_switch ? "armed" : "off"}`);
     if (s.hint) {
       console.log(`  ${s.hint}`);
     }
@@ -168,11 +179,84 @@ async function statusCommand(flags) {
   }
   console.log("status: connected");
   console.log(`  exit   ${s.exit.id} (${s.exit.protocol})`);
+  const ks = s.kill_switch_state || { enforcing: s.kill_switch, blocked_connections: 0 };
+  console.log(
+    `  kill   ${ks.enforcing ? "armed" : s.kill_switch ? "armed (overridden by --allow-direct)" : "off"}` +
+      `  blocked=${ks.blocked_connections || 0}`
+  );
   console.log(`  socks  ${s.socks.host}:${s.socks.port}`);
   console.log(`  http   ${s.http.host}:${s.http.port}`);
   console.log(
     `  traffic in=${formatBytes(s.traffic.bytes_in)} out=${formatBytes(s.traffic.bytes_out)} mrg~${s.traffic.estimated_mrg_cost}`
   );
+}
+
+async function killSwitchCommand(flags) {
+  const cfg = loadConfig();
+  const mode = isTrue(flags.revert) ? "revert" : "apply";
+  const run = isTrue(flags.apply) || isTrue(flags.revert);
+  const platform = flags.platform ? String(flags.platform) : process.platform;
+
+  const targets = await killSwitchTargets(cfg, flags);
+  const plan = await buildFirewallPlan({
+    platform,
+    targets,
+    ruleName: flags["rule-name"] ? String(flags["rule-name"]) : DEFAULT_RULE_NAME,
+    allowLan: isTrue(flags["allow-lan"]),
+    allowDns: isTrue(flags["allow-dns"])
+  });
+
+  if (!run) {
+    if (flags.json) {
+      console.log(JSON.stringify({ armed: Boolean(cfg.killSwitch), mode, plan }, null, 2));
+      return;
+    }
+    console.log(`proxy guard: ${cfg.killSwitch ? "armed" : "off"}  (trucvpn configure --kill-switch true|false)`);
+    console.log(formatPlan(plan, { mode }));
+    console.log("");
+    console.log(`nothing was changed. To run these: trucvpn kill-switch --${mode === "revert" ? "revert" : "apply"}`);
+    return;
+  }
+
+  const result = await executePlan(plan, { mode, confirm: true });
+  if (flags.json) {
+    console.log(JSON.stringify({ mode, plan, result }, null, 2));
+  } else {
+    for (const s of result.executed) {
+      console.log(`${s.ok ? "ok  " : "FAIL"} ${s.command}`);
+      if (s.error) {
+        console.log(`     ${s.error}`);
+      }
+    }
+    if (!result.ok) {
+      console.log(`error: ${result.error}`);
+      if (result.hint) {
+        console.log(`  ${result.hint}`);
+      }
+    } else if (mode === "apply") {
+      console.log("kill switch rules are in force. They survive TrucVPN exiting.");
+      console.log("Remove them with: trucvpn kill-switch --revert");
+    } else {
+      console.log("kill switch rules removed.");
+    }
+  }
+  if (!result.ok) {
+    process.exitCode = 1;
+  }
+}
+
+/** Which endpoints must stay reachable while everything else is blocked. */
+async function killSwitchTargets(cfg, flags) {
+  const exits = await listExits(cfg);
+  const st = await session.status();
+  const activeExit = st.connected ? st.exit : st.session_file && st.session_file.exit;
+  return selectTargets({
+    config: cfg,
+    exits,
+    activeExit,
+    exitId: flags.exit || flags.e ? String(flags.exit || flags.e) : null,
+    allExits: isTrue(flags["all-exits"])
+  });
 }
 
 async function doctorCommand() {
@@ -199,7 +283,11 @@ async function demoCommand(flags) {
   console.log("TrucVPN demo");
   console.log(`  catalog exits: ${exits.length}`);
   console.log(`  connecting via ${direct.id} ...`);
-  const s = await session.connect({ exitId: direct.id, json: true });
+  const s = await session.connect({
+    exitId: direct.id,
+    allowDirect: isTrue(flags["allow-direct"]),
+    json: true
+  });
   const st = s.status();
   console.log(`  SOCKS5 ${st.socks.host}:${st.socks.port}`);
   console.log(`  HTTP   ${st.http.host}:${st.http.port}`);
@@ -223,6 +311,17 @@ async function daemonCommand(flags) {
 
 function redact(cfg) {
   return { ...cfg };
+}
+
+/** `--flag`, `--flag true`, `--flag 1`, `--flag yes` are all true; `--flag false` is not. */
+function isTrue(value) {
+  if (value === true) {
+    return true;
+  }
+  if (typeof value !== "string") {
+    return false;
+  }
+  return ["true", "1", "yes", "on"].includes(value.trim().toLowerCase());
 }
 
 function parseFlags(argv) {

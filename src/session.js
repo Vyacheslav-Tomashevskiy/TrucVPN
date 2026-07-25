@@ -5,6 +5,7 @@ const { createSocks5Server } = require("./proxy/socks5");
 const { createHttpProxyServer } = require("./proxy/http");
 const { loadConfig, saveSession, loadSession } = require("./config");
 const { listExits, pickExit, findExit } = require("./catalog");
+const { createKillSwitch } = require("./killswitch");
 
 /** In-process active VPN session (one per CLI process). */
 let active = null;
@@ -13,7 +14,7 @@ function getActive() {
   return active;
 }
 
-async function connect({ exitId, region, json } = {}) {
+async function connect({ exitId, region, json, allowDirect } = {}) {
   if (active) {
     throw new Error("already connected - disconnect first");
   }
@@ -45,6 +46,26 @@ async function connect({ exitId, region, json } = {}) {
     }
   }
 
+  const killSwitch = createKillSwitch({
+    enabled: config.killSwitch,
+    allowDirect: Boolean(allowDirect)
+  });
+
+  // Fail closed BEFORE opening any listener: an armed kill switch must not
+  // hand back a session whose every request would be refused, and must never
+  // let the silent direct fallback carry traffic from the real address.
+  const verdict = killSwitch.check(effectiveExit);
+  if (!verdict.allowed) {
+    const err = new Error(`kill switch: ${verdict.message}`);
+    err.code = "KILL_SWITCH";
+    err.reason = verdict.reason;
+    err.hint =
+      verdict.reason === "direct_fallback"
+        ? "start the share node (mrgminner share start) or pick a reachable exit; --allow-direct overrides for this run"
+        : "pick a residential exit (trucvpn list); --allow-direct overrides for this run";
+    throw err;
+  }
+
   const meter = new BandwidthMeter();
   const logs = [];
   const onLog = (line) => {
@@ -60,14 +81,16 @@ async function connect({ exitId, region, json } = {}) {
     port: config.localSocksPort,
     getExit,
     meter,
-    onLog
+    onLog,
+    killSwitch
   });
   const httpProxy = await createHttpProxyServer({
     host: config.localHttpHost,
     port: config.localHttpPort,
     getExit,
     meter,
-    onLog
+    onLog,
+    killSwitch
   });
 
   const session = {
@@ -78,6 +101,7 @@ async function connect({ exitId, region, json } = {}) {
     socks: { host: config.localSocksHost, port: config.localSocksPort },
     http: { host: config.localHttpHost, port: config.localHttpPort },
     kill_switch: Boolean(config.killSwitch),
+    killSwitch,
     split_tunnel: config.splitTunnel || [],
     consumer_mrg_per_gb: config.consumerMrgPerGb,
     meter,
@@ -93,6 +117,7 @@ async function connect({ exitId, region, json } = {}) {
         socks: this.socks,
         http: this.http,
         kill_switch: this.kill_switch,
+        kill_switch_state: this.killSwitch.snapshot(),
         split_tunnel: this.split_tunnel,
         traffic: this.meter.snapshot(this.consumer_mrg_per_gb),
         recent_logs: this.logs.slice(-10)
@@ -115,6 +140,11 @@ async function connect({ exitId, region, json } = {}) {
     console.log(`  HTTP    ${config.localHttpHost}:${config.localHttpPort}`);
     if (effectiveExit.source === "direct-fallback") {
       console.log("  Note: MRGMinner share offline - using direct dial. Run: mrgminner share start");
+    }
+    if (killSwitch.enforcing) {
+      console.log("  Kill switch armed: direct dials are refused. OS rules: trucvpn kill-switch");
+    } else if (killSwitch.enabled) {
+      console.log("  Kill switch armed but overridden by --allow-direct - traffic may leave from your own address");
     }
   }
   return session;
@@ -145,8 +175,10 @@ async function status() {
     return active.status();
   }
   const disk = loadSession();
+  const config = loadConfig();
   return {
     connected: false,
+    kill_switch: Boolean(config.killSwitch),
     session_file: disk,
     hint: "run: trucvpn connect"
   };

@@ -3,12 +3,16 @@
 const http = require("node:http");
 const net = require("node:net");
 const { connectViaExit } = require("./upstream");
+const { PASSTHROUGH } = require("../killswitch");
 
 /**
  * Local HTTP proxy with CONNECT support (browsers / system proxy).
+ *
+ * `killSwitch` is optional; without one the server behaves exactly as before.
  */
-function createHttpProxyServer({ host, port, getExit, meter, onLog }) {
+function createHttpProxyServer({ host, port, getExit, meter, onLog, killSwitch }) {
   const log = onLog || (() => {});
+  const guard = killSwitch || PASSTHROUGH;
 
   const server = http.createServer((req, res) => {
     // plain HTTP proxy
@@ -17,6 +21,14 @@ function createHttpProxyServer({ host, port, getExit, meter, onLog }) {
     try {
       const u = new URL(req.url);
       const exit = typeof getExit === "function" ? getExit() : null;
+      const verdict = guard.guard(exit);
+      if (!verdict.allowed) {
+        log(`http kill-switch blocked ${u.hostname} (${verdict.reason})`);
+        res.writeHead(403, { "Content-Type": "text/plain" });
+        res.end(`TrucVPN kill switch: ${verdict.message}\n`);
+        cleanup();
+        return;
+      }
       connectViaExit(exit, u.hostname, Number(u.port || 80))
         .then((remote) => {
           const headers = { ...req.headers, host: u.host };
@@ -75,6 +87,19 @@ function createHttpProxyServer({ host, port, getExit, meter, onLog }) {
     const [hostName, portStr] = String(req.url || "").split(":");
     const targetPort = Number(portStr || 443);
     const exit = typeof getExit === "function" ? getExit() : null;
+    const verdict = guard.guard(exit);
+    if (!verdict.allowed) {
+      const body = `TrucVPN kill switch: ${verdict.message}\n`;
+      clientSocket.write(
+        "HTTP/1.1 403 Forbidden\r\n" +
+          "Content-Type: text/plain\r\n" +
+          `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n` +
+          body
+      );
+      log(`http-connect kill-switch blocked ${hostName}:${targetPort} (${verdict.reason})`);
+      cleanup();
+      return;
+    }
     connectViaExit(exit, hostName, targetPort)
       .then((remote) => {
         clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
