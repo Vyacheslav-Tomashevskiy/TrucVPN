@@ -4,6 +4,7 @@ const { loadConfig, saveConfig } = require("./config");
 const { listExits, pickExit, findExit, sampleExits, summarizeRegions } = require("./catalog");
 const session = require("./session");
 const { startControlDaemon } = require("./dashboard");
+const tun = require("./tun");
 const { formatBytes } = require("./meter");
 const pkg = require("../package.json");
 
@@ -38,6 +39,8 @@ async function main(argv) {
     case "dashboard":
     case "gui":
       return daemonCommand(flags);
+    case "tun":
+      return tunCommand(flags);
     case "doctor":
       return doctorCommand(flags);
     default:
@@ -56,6 +59,7 @@ Usage:
   trucvpn connect [--exit ID] [--region CODE] [--json]
   trucvpn disconnect [--json]
   trucvpn status [--json]
+  trucvpn tun status|plan|config|keygen [--exit ID] [--json]
   trucvpn doctor
   trucvpn demo
   trucvpn daemon [--host HOST] [--port N]
@@ -173,6 +177,59 @@ async function statusCommand(flags) {
   console.log(
     `  traffic in=${formatBytes(s.traffic.bytes_in)} out=${formatBytes(s.traffic.bytes_out)} mrg~${s.traffic.estimated_mrg_cost}`
   );
+}
+
+async function tunCommand(flags) {
+  const sub = (flags._ && flags._[0]) || "status";
+  const cfg = loadConfig();
+  const detection = tun.detectTunSupport();
+
+  if (sub === "keygen") {
+    const kp = tun.generateKeypair();
+    const out = { ...kp, preshared_key: tun.generatePresharedKey() };
+    if (flags.json) {
+      console.log(JSON.stringify(out, null, 2));
+      return;
+    }
+    console.log(`private_key    ${out.private_key}`);
+    console.log(`public_key     ${out.public_key}`);
+    console.log(`preshared_key  ${out.preshared_key}`);
+    console.log("Keys are printed, not stored. The exit needs the public key only.");
+    return;
+  }
+
+  let exit = null;
+  if (sub !== "status" || flags.exit) {
+    const exits = await listExits(cfg);
+    exit = flags.exit ? findExit(exits, String(flags.exit)) : pickExit(exits, cfg.preferredRegion);
+    if (flags.exit && !exit) {
+      throw new Error(`unknown exit: ${flags.exit}`);
+    }
+  }
+  const plan = tun.buildTunnelPlan({ exit, config: cfg, detection });
+
+  if (sub === "config") {
+    console.log(tun.renderWgQuickConfig(plan));
+    return;
+  }
+
+  if (flags.json) {
+    console.log(JSON.stringify({ detection, plan, commands: tun.wgQuickCommands(plan) }, null, 2));
+    return;
+  }
+
+  console.log(`tun path: stub (data path stays SOCKS5 ${cfg.localSocksHost}:${cfg.localSocksPort})`);
+  console.log(`  driver     ${detection.driver || "-"}  available=${detection.available}  privileged=${detection.privileged}`);
+  console.log(`  reason     ${detection.reason}`);
+  if (sub === "plan") {
+    console.log(`  interface  ${plan.interface.name}  ${plan.interface.address}  mtu=${plan.interface.mtu}`);
+    console.log(`  endpoint   ${plan.peer.endpoint || "-"}  exit=${plan.exit_id || "-"}`);
+    console.log(`  allowed    ${plan.peer.allowed_ips.length} prefixes (endpoint and LAN kept direct)`);
+    console.log(`  direct     ${plan.peer.keep_direct.join(", ") || "-"}`);
+  }
+  for (const r of plan.refusals) {
+    console.log(`  refuses    ${r}`);
+  }
 }
 
 async function doctorCommand() {

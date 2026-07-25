@@ -133,6 +133,14 @@ flags implemented by `trucvpn configure` and `trucvpn daemon`.
 | `trucvpn status` | Show connection and traffic |
 | `trucvpn doctor` | Print health report |
 | `trucvpn daemon` | Start local JSON control daemon |
+| `trucvpn tun` | Kernel TUN path: driver check, route/config plan, keygen ([design](docs/design-tun.md), stub) |
+
+### Optional kernel TUN path (stub)
+
+`trucvpn tun status|plan|config|keygen` prepares the Wintun / WireGuard path described in
+[docs/design-tun.md](docs/design-tun.md): driver detection, X25519 keys, an AllowedIPs plan
+that keeps the exit endpoint and the LAN off the tunnel, and a `wg-quick` config render.
+It loads no driver and moves no packets — SOCKS5/HTTP stays the data path.
 
 ## Windows System Proxy
 
